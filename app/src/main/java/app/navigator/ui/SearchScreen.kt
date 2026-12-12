@@ -50,6 +50,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextOverflow
+import app.navigator.App
+import app.navigator.data.Station
+import app.navigator.data.Trip
+import app.navigator.data.TrainPosition
+import app.navigator.data.nextStopIndex
+import app.navigator.data.positionAt
+import kotlinx.coroutines.launch
+import java.time.Duration
+import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
@@ -63,11 +80,22 @@ private val shortcuts = listOf(
 )
 
 @Composable
-fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> Unit) {
+fun SearchScreen(model: SearchModel, onOpenLive: () -> Unit) {
     val c = LocalColors.current
-    var from by rememberSaveable { mutableStateOf("Köln Hbf") }
-    var to by rememberSaveable { mutableStateOf("Berlin Hbf") }
-    var mode by rememberSaveable { mutableIntStateOf(0) } // 0 = Ab, 1 = An
+    var focused by remember { mutableIntStateOf(-1) } // 0 = Von, 1 = Nach
+    var showTime by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+
+    val activeText = when (focused) { 0 -> model.fromText; 1 -> model.toText; else -> "" }
+    val activeStation = when (focused) { 0 -> model.from; 1 -> model.to; else -> null }
+    var suggestions by remember { mutableStateOf<List<Station>>(emptyList()) }
+    LaunchedEffect(activeText, focused) {
+        suggestions = if (focused < 0 || activeStation?.name == activeText) emptyList() else {
+            delay(150)
+            model.suggestions(activeText)
+        }
+    }
 
     Column(
         Modifier
@@ -84,32 +112,46 @@ fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> 
         }
 
         RouteCard(
-            from = from, to = to,
-            onFrom = { from = it }, onTo = { to = it },
-            onSwap = { val f = from; from = to; to = f },
+            from = model.fromText, to = model.toText,
+            onFrom = model::editFrom, onTo = model::editTo,
+            onSwap = model::swap,
+            onFocus = { focused = it },
+            onSubmit = { focus.clearFocus(); model.search() },
         )
 
+        if (suggestions.isNotEmpty()) {
+            SuggestionList(suggestions) { st ->
+                if (focused == 0) model.pickFrom(st) else model.pickTo(st)
+                suggestions = emptyList()
+                if (focused == 0) focus.moveFocus(FocusDirection.Down) else focus.clearFocus()
+            }
+        }
+        model.formError?.let { Text(it, style = ts(13, FontWeight.SemiBold, c.redInk)) }
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Segmented(listOf("Ab", "An"), mode, { mode = it })
+            Segmented(listOf("Ab", "An"), if (model.arrival) 1 else 0, { model.arrival = it == 1 })
             Row(
                 Modifier
                     .weight(1f)
                     .height(44.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(c.card)
-                    .clickable { },
+                    .clickable { showTime = true },
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LineIconView(Icons.Clock, 15.dp, c.muted)
-                Text("Jetzt · ${rememberClock()}", style = ts(13, FontWeight.SemiBold, c.ink), maxLines = 1)
+                val tm = model.time
+                Text(
+                    if (tm == null) "Jetzt · ${rememberClock()}" else "${dayText(tm)} · ${hm(tm)}",
+                    style = ts(13, FontWeight.SemiBold, c.ink), maxLines = 1,
+                )
             }
             Box(
                 Modifier
                     .height(44.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(c.card)
-                    .clickable { }
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
             ) { Text("1 · 2. Kl.", style = ts(13, FontWeight.SemiBold, c.ink), maxLines = 1) }
@@ -117,8 +159,7 @@ fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> 
                 Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(c.card)
-                    .tap("Weitere Optionen") { },
+                    .background(c.card),
                 contentAlignment = Alignment.Center,
             ) { LineIconView(Icons.Sliders, 18.dp, c.ink) }
         }
@@ -129,7 +170,7 @@ fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> 
                 .height(56.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(BrandRed)
-                .clickable { onSearch(from, to, mode == 1) },
+                .clickable { focus.clearFocus(); model.search() },
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -150,7 +191,11 @@ fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> 
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(shortcuts) { s -> ShortcutCard(s) { to = s.to } }
+                    items(shortcuts) { s ->
+                        ShortcutCard(s) {
+                            scope.launch { model.suggestions(s.to).firstOrNull()?.let(model::pickTo) }
+                        }
+                    }
                     item {
                         Box(
                             Modifier
@@ -165,10 +210,52 @@ fun SearchScreen(onOpenLive: () -> Unit, onSearch: (String, String, Boolean) -> 
             }
         }
 
-        Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Deine letzte Fahrt", style = ts(15, FontWeight.Bold, c.ink))
-            LastTripCard(onOpenLive)
+        LastTrip(onOpenLive)
+    }
+
+    if (showTime) {
+        TimeDialog(
+            initial = model.time,
+            onDismiss = { showTime = false },
+            onPick = { model.time = it; showTime = false },
+        )
+    }
+}
+
+@Composable
+private fun SuggestionList(items: List<Station>, onPick: (Station) -> Unit) {
+    val c = LocalColors.current
+    val shape = RoundedCornerShape(16.dp)
+    Column(Modifier.fillMaxWidth().softShadow(shape, 4.dp).clip(shape).background(c.card)) {
+        items.forEachIndexed { i, st ->
+            if (i > 0) Box(Modifier.padding(start = 48.dp).fillMaxWidth().height(1.dp).background(c.div))
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(st) }.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                LineIconView(Icons.Train, 16.dp, c.muted)
+                Text(st.name, style = ts(15, FontWeight.SemiBold, c.ink))
+            }
         }
+    }
+}
+
+/** „Deine letzte Fahrt“ – echte Daten der zuletzt verfolgten Fahrt; ausgeblendet, wenn es keine gibt. */
+@Composable
+private fun LastTrip(onOpenLive: () -> Unit) {
+    val tripId = App.saved.liveTripId.value ?: return
+    val trip by produceState<Trip?>(null, tripId) {
+        while (true) {
+            value = runCatching { App.timetable.trip(tripId) }.getOrNull() ?: value
+            delay(60_000)
+        }
+    }
+    val tr = trip ?: return
+    val c = LocalColors.current
+    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Deine letzte Fahrt", style = ts(15, FontWeight.Bold, c.ink))
+        LastTripCard(tr, onOpenLive)
     }
 }
 
@@ -186,7 +273,11 @@ private fun rememberClock(): String {
 }
 
 @Composable
-private fun RouteCard(from: String, to: String, onFrom: (String) -> Unit, onTo: (String) -> Unit, onSwap: () -> Unit) {
+private fun RouteCard(
+    from: String, to: String,
+    onFrom: (String) -> Unit, onTo: (String) -> Unit, onSwap: () -> Unit,
+    onFocus: (Int) -> Unit, onSubmit: () -> Unit,
+) {
     val c = LocalColors.current
     val shape = RoundedCornerShape(24.dp)
     Box(
@@ -206,7 +297,7 @@ private fun RouteCard(from: String, to: String, onFrom: (String) -> Unit, onTo: 
             .padding(start = 20.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            StationField("Von", from, onFrom, ImeAction.Next) {
+            StationField("Von", from, onFrom, ImeAction.Next, { onFocus(if (it) 0 else -1) }, onSubmit) {
                 Box(
                     Modifier
                         .size(16.dp)
@@ -222,7 +313,7 @@ private fun RouteCard(from: String, to: String, onFrom: (String) -> Unit, onTo: 
                     .height(1.dp)
                     .background(c.div),
             )
-            StationField("Nach", to, onTo, ImeAction.Search) {
+            StationField("Nach", to, onTo, ImeAction.Search, { onFocus(if (it) 1 else -1) }, onSubmit) {
                 Box(Modifier.size(16.dp).clip(CircleShape).background(BrandRed))
             }
         }
@@ -246,6 +337,8 @@ private fun StationField(
     value: String,
     onChange: (String) -> Unit,
     ime: ImeAction,
+    onFocusChange: (Boolean) -> Unit,
+    onSubmit: () -> Unit,
     dot: @Composable () -> Unit,
 ) {
     val c = LocalColors.current
@@ -264,7 +357,8 @@ private fun StationField(
                 textStyle = ts(30, FontWeight.ExtraBold, c.ink, -0.02f),
                 cursorBrush = SolidColor(BrandRed),
                 keyboardOptions = KeyboardOptions(imeAction = ime),
-                modifier = Modifier.fillMaxWidth(),
+                keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { onFocusChange(it.isFocused) },
             )
         }
     }
@@ -300,9 +394,22 @@ private fun ShortcutCard(s: Shortcut, onPick: () -> Unit) {
 }
 
 @Composable
-private fun LastTripCard(onOpenLive: () -> Unit) {
+private fun LastTripCard(trip: Trip, onOpenLive: () -> Unit) {
     val c = LocalColors.current
     val sub = Color(0xFFB4B9C2)
+    val now by produceState(LocalDateTime.now()) { while (true) { delay(10_000); value = LocalDateTime.now() } }
+    val first = trip.stopovers.first()
+    val last = trip.stopovers.last()
+    val pos = trip.positionAt(now)
+    val next = trip.nextStopIndex(now)?.let { trip.stopovers[it] }
+    val delayMin = (next?.arrivalDelay ?: last.arrivalDelay ?: 0)
+    val total = Duration.between(first.departure, last.arrival).seconds.toFloat().coerceAtLeast(1f)
+    val progress = (Duration.between(first.departure, now).seconds / total).coerceIn(0f, 1f)
+    val (statusText, live) = when (pos) {
+        is TrainPosition.NotStarted -> "Abfahrt ${hm(first.departure)}" to false
+        TrainPosition.Arrived -> "Angekommen" to false
+        else -> (if (delayMin > 0) "Live · +$delayMin min" else "Live · pünktlich") to true
+    }
     Column(
         Modifier
             .fillMaxWidth()
@@ -314,28 +421,31 @@ private fun LastTripCard(onOpenLive: () -> Unit) {
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TrainBadge("ICE 945", Color.White, Color(0xFF131821))
-                Text("Heute · Gleis 4", style = ts(12, color = sub))
+                TrainBadge(trip.line, Color.White, Color(0xFF131821))
+                Text("${dayText(first.plannedDeparture!!)} · Gleis ${first.platform ?: "–"}", style = ts(12, color = sub), maxLines = 1)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFFFF5A5A)))
-                Text("Live · +4 min", style = ts(12, FontWeight.Bold, Color(0xFFFF8A8A)))
+                if (live) Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFFFF5A5A)))
+                Text(statusText, style = ts(12, FontWeight.Bold, if (live && delayMin > 0) Color(0xFFFF8A8A) else sub))
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Column {
-                Text("15:10", style = ts(22, FontWeight.ExtraBold, Color.White))
-                Text("Köln Hbf", style = ts(12, color = sub))
+                Text(hm(first.departure), style = ts(22, FontWeight.ExtraBold, Color.White))
+                Text(first.station.name, style = ts(12, color = sub), maxLines = 1)
             }
-            ProgressTrack(0.58f, Modifier.weight(1f))
+            ProgressTrack(progress, Modifier.weight(1f))
             Column(horizontalAlignment = Alignment.End) {
-                Text("19:36", style = ts(22, FontWeight.ExtraBold, Color.White))
-                Text("Berlin Hbf", style = ts(12, color = sub))
+                Text(hm(last.arrival), style = ts(22, FontWeight.ExtraBold, Color.White))
+                Text(last.station.name, style = ts(12, color = sub), maxLines = 1)
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF2B313B)))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Nächster Halt: Hannover Hbf 17:56", style = ts(13, color = sub), modifier = Modifier.weight(1f), maxLines = 1)
+            Text(
+                if (next != null) "Nächster Halt: ${next.station.name} ${hm(next.arrival ?: next.departure)}" else "Ziel erreicht",
+                style = ts(13, color = sub), modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.width(8.dp))
             Text("Live verfolgen ›", style = ts(13, FontWeight.Bold, Color.White))
         }
