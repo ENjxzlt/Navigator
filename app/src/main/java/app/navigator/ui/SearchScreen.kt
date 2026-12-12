@@ -247,7 +247,8 @@ private fun LastTrip(onOpenLive: () -> Unit) {
     val tripId = App.saved.liveTripId.value ?: return
     val trip by produceState<Trip?>(null, tripId) {
         while (true) {
-            value = runCatching { App.timetable.trip(tripId) }.getOrNull() ?: value
+            val fresh = runCatching { App.timetable.trip(tripId) }.getOrNull()
+            if (fresh != null) value = fresh
             delay(60_000)
         }
     }
