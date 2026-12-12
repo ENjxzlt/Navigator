@@ -245,10 +245,10 @@ private fun SuggestionList(items: List<Station>, onPick: (Station) -> Unit) {
 @Composable
 private fun LastTrip(onOpenLive: () -> Unit) {
     val tripId = App.saved.liveTripId.value ?: return
-    val trip by produceState<Trip?>(null, tripId) {
+    var trip by remember(tripId) { mutableStateOf<Trip?>(null) }
+    LaunchedEffect(tripId) {
         while (true) {
-            val fresh = runCatching { App.timetable.trip(tripId) }.getOrNull()
-            if (fresh != null) value = fresh
+            runCatching { App.timetable.trip(tripId) }.onSuccess { trip = it }
             delay(60_000)
         }
     }
